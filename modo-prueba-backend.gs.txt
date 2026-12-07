@@ -1,0 +1,487 @@
+/**
+ * Bazán Barber · sistema de turnos (Kikar)
+ * Backend en Google Apps Script sobre una planilla de Google Sheets.
+ *
+ * Cómo se instala: ver README.md. Resumen:
+ *   1. Crear una planilla nueva, Extensiones > Apps Script, pegar este archivo y appsscript.json.
+ *   2. Configuración del proyecto > Propiedades de la secuencia de comandos: ADMIN_PASSWORD = la clave del panel.
+ *   3. Ejecutar setup() una vez (crea las pestañas y el recordatorio diario).
+ *   4. Implementar > Nueva implementación > Aplicación web (ejecutar como yo, acceso: cualquier usuario).
+ *   5. Pegar la URL /exec en web/config.js.
+ */
+
+const ZONA = 'America/Argentina/Cordoba';
+const TABLAS = {
+  Config: ['clave', 'valor'],
+  Servicios: ['id', 'nombre', 'minutos', 'precio', 'precioEfectivo', 'desc', 'activo', 'orden', 'enPlan'],
+  Clientes: ['id', 'nombre', 'email', 'tel', 'club', 'alta', 'notas'],
+  Turnos: ['id', 'cliente', 'serv', 'dia', 'hora', 'estado', 'premio', 'medio', 'monto', 'creado', 'token', 'nota', 'abono'],
+  Abonos: ['id', 'cliente', 'dia', 'vence', 'cortes', 'monto', 'medio'],
+  GastosFijos: ['id', 'nombre', 'monto', 'frec', 'ajustes'],
+  GastosVar: ['id', 'dia', 'concepto', 'monto'],
+  Bloqueos: ['id', 'dia', 'desde', 'hasta', 'motivo'],
+};
+const NUMEROS = ['minutos', 'precio', 'precioEfectivo', 'orden', 'monto', 'cortes'];
+const BOOLEANOS = ['activo', 'club', 'premio', 'enPlan'];
+
+const CONFIG_INICIAL = {
+  negocio: {
+    nombre: 'Bazán Barber', bajada: 'Barbería · Córdoba Capital', direccion: 'Parravicini 3147', ciudad: 'Córdoba Capital', wa: '3513650283', instagram: 'bazanbarber_',
+    color: '#111111', hero: 'Más que un corte,\nuna experiencia.', desc: 'Fade, diseños y cortes con detalle. Elegí día y horario y reservá en un minuto.',
+  },
+  // Minutos desde las 00:00. Cada día puede tener más de una franja. 0 = domingo.
+  // Lunes a viernes 9:00 a 11:30 y 18:50 a 22:30 · sábado 10:00 a 19:30.
+  horarios: { 0: [], 1: [[540, 690], [1130, 1350]], 2: [[540, 690], [1130, 1350]], 3: [[540, 690], [1130, 1350]], 4: [[540, 690], [1130, 1350]], 5: [[540, 690], [1130, 1350]], 6: [[600, 1170]] },
+  paso: 35,
+  anticipacionMin: 30,
+  diasMax: 30,
+  // Club: cada corte suma un sello. Los premios se aplican en ese número de corte y la tarjeta vuelve a empezar después del último.
+  club: { on: true, premios: [{ visita: 5, tipo: 'pct', pct: 50 }, { visita: 8, tipo: 'gratis', pct: 100 }] },
+  // Plan semanal: se paga al principio y da una cantidad de cortes que vencen a los X días. Los cortes del plan no suman sellos del club.
+  plan: { on: true, nombre: 'Plan semanal', precio: 40000, cortes: 4, dias: 30 },
+};
+// [nombre, minutos, precio, precio en efectivo, entra en el plan, descripción]
+const SERVICIOS_INICIALES = [
+  ['Corte', 30, 12000, 0, true, 'Corte de pelo.'],
+  ['Corte y barba', 35, 15000, 0, false, 'Corte completo y barba.'],
+  ['Servicio premium', 45, 16000, 0, false, 'Corte de pelo, perfilado de cejas, toalla caliente, mascarilla de puntos negros y perfume.'],
+];
+
+/* ═════════ Instalación ═════════ */
+function setup() {
+  const ss = SpreadsheetApp.getActiveSpreadsheet();
+  Object.keys(TABLAS).forEach(function (nombre) {
+    let h = ss.getSheetByName(nombre);
+    if (!h) h = ss.insertSheet(nombre);
+    h.getRange(1, 1, h.getMaxRows(), h.getMaxColumns()).setNumberFormat('@');
+    h.getRange(1, 1, 1, TABLAS[nombre].length).setValues([TABLAS[nombre]]).setFontWeight('bold');
+    h.setFrozenRows(1);
+  });
+  const sobra = ss.getSheetByName('Hoja 1') || ss.getSheetByName('Sheet1');
+  if (sobra && ss.getSheets().length > 1) ss.deleteSheet(sobra);
+  if (!leerTabla('Config').length) {
+    Object.keys(CONFIG_INICIAL).forEach(function (k) { agregar('Config', { clave: k, valor: JSON.stringify(CONFIG_INICIAL[k]) }); });
+  }
+  if (!leerTabla('Servicios').length) {
+    SERVICIOS_INICIALES.forEach(function (s, i) {
+      agregar('Servicios', { id: id_(), nombre: s[0], minutos: s[1], precio: s[2], precioEfectivo: s[3], enPlan: s[4], desc: s[5], activo: true, orden: i });
+    });
+  }
+  ScriptApp.getProjectTriggers().forEach(function (t) { if (t.getHandlerFunction() === 'recordatorios') ScriptApp.deleteTrigger(t); });
+  ScriptApp.newTrigger('recordatorios').timeBased().everyDays(1).atHour(18).inTimezone(ZONA).create();
+  if (!PropertiesService.getScriptProperties().getProperty('ADMIN_PASSWORD')) {
+    Logger.log('Falta la propiedad ADMIN_PASSWORD: cargala en Configuración del proyecto > Propiedades de la secuencia de comandos.');
+  }
+  Logger.log('Listo. Ahora implementá como aplicación web.');
+}
+
+/* ═════════ Entrada HTTP ═════════ */
+function doGet(e) {
+  return salida({ ok: true, msg: 'API de turnos de ' + config_().negocio.nombre });
+}
+
+function doPost(e) {
+  let pedido;
+  try { pedido = JSON.parse(e.postData.contents); } catch (err) { return salida({ ok: false, error: 'Pedido inválido.' }); }
+  const accion = pedido.accion, d = pedido.datos || {};
+  try {
+    const publicas = { publico: publico, reservar: reservar, cancelar: cancelar, codigo: enviarCodigo, cuenta: cuenta, login: login };
+    if (publicas[accion]) return salida(Object.assign({ ok: true }, publicas[accion](d)));
+    if (!tokenValido_(pedido.token)) return salida({ ok: false, error: 'Tu sesión venció. Volvé a entrar.', sesion: false });
+    const privadas = {
+      panel: panel, guardarTurno: guardarTurno, guardarCliente: guardarCliente, guardarConfig: guardarConfig,
+      guardarServicios: guardarServicios, guardarFijo: guardarFijo, borrarFijo: borrarFijo,
+      guardarVariable: guardarVariable, borrarVariable: borrarVariable,
+      guardarBloqueo: guardarBloqueo, borrarBloqueo: borrarBloqueo, guardarAbono: guardarAbono, borrarAbono: borrarAbono, cambiarClave: cambiarClave, salir: salir,
+    };
+    if (!privadas[accion]) return salida({ ok: false, error: 'Acción desconocida.' });
+    return salida(Object.assign({ ok: true }, privadas[accion](d, pedido.token)));
+  } catch (err) {
+    return salida({ ok: false, error: err.message || String(err) });
+  }
+}
+function salida(obj) { return ContentService.createTextOutput(JSON.stringify(obj)).setMimeType(ContentService.MimeType.JSON); }
+
+/* ═════════ Público ═════════ */
+function publico() {
+  const c = config_(), hoy = hoy_(), hasta = sumar_(hoy, c.diasMax + 1);
+  const servicios = leerTabla('Servicios').filter(function (s) { return s.activo; }).sort(porOrden_);
+  const ocupados = leerTabla('Turnos').filter(function (t) { return activo_(t) && t.dia >= hoy && t.dia <= hasta; })
+    .map(function (t) { return { dia: t.dia, hora: t.hora, min: minutosServ_(t.serv) }; });
+  const bloqueos = leerTabla('Bloqueos').filter(function (b) { return b.dia >= hoy; })
+    .map(function (b) { return { dia: b.dia, desde: b.desde, hasta: b.hasta }; });
+  return { negocio: c.negocio, horarios: c.horarios, paso: c.paso, anticipacionMin: c.anticipacionMin, diasMax: c.diasMax, club: c.club, plan: c.plan, servicios: servicios, ocupados: ocupados, bloqueos: bloqueos, hoy: hoy };
+}
+
+function reservar(d) {
+  const nombre = String(d.nombre || '').trim(), email = String(d.email || '').trim().toLowerCase(), tel = String(d.tel || '').trim();
+  if (nombre.length < 2) throw new Error('Poné tu nombre.');
+  if (!/^\S+@\S+\.\S+$/.test(email)) throw new Error('Revisá el email.');
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    const c = config_();
+    const serv = leerTabla('Servicios').filter(function (s) { return s.id === d.serv && s.activo; })[0];
+    if (!serv) throw new Error('Ese servicio ya no está disponible.');
+    const libre = horarioLibre_(d.dia, d.hora, serv.minutos, null, true);
+    if (libre !== true) throw new Error(libre);
+    let cli = leerTabla('Clientes').filter(function (x) { return x.email === email; })[0];
+    if (!cli) {
+      cli = { id: id_(), nombre: nombre, email: email, tel: tel, club: !!(c.club.on && d.unirse), alta: hoy_(), notas: '' };
+      agregar('Clientes', cli);
+    } else {
+      const cambios = {};
+      if (tel && !cli.tel) cambios.tel = tel;
+      if (d.unirse && c.club.on && !cli.club) cambios.club = true;
+      if (Object.keys(cambios).length) { Object.assign(cli, cambios); actualizar('Clientes', cli); }
+    }
+    const t = { id: id_(), cliente: cli.id, serv: serv.id, dia: d.dia, hora: d.hora, estado: 'reservado', premio: false, medio: '', monto: '', creado: ahora_(), token: Utilities.getUuid().replace(/-/g, ''), nota: '' };
+    agregar('Turnos', t);
+    mail_('confirmacion', cli, t, serv, c);
+    return { turno: publicoTurno_(t, serv), club: club_(cli.id, c), cliente: { nombre: cli.nombre, email: cli.email } };
+  } finally { lock.releaseLock(); }
+}
+
+function cancelar(d) {
+  const t = leerTabla('Turnos').filter(function (x) { return x.token && x.token === d.token; })[0];
+  if (!t) throw new Error('No encontramos ese turno.');
+  if (t.estado === 'cancelado') return { turno: { dia: t.dia, hora: t.hora, estado: 'cancelado' } };
+  if (t.dia + ' ' + t.hora < hoy_() + ' ' + ahoraHora_()) throw new Error('Ese turno ya pasó.');
+  t.estado = 'cancelado'; actualizar('Turnos', t);
+  const cli = clientePorId_(t.cliente), serv = servicioPorId_(t.serv), c = config_();
+  mail_('cancelacion', cli, t, serv, c);
+  return { turno: { dia: t.dia, hora: t.hora, estado: 'cancelado' } };
+}
+
+function enviarCodigo(d) {
+  const email = String(d.email || '').trim().toLowerCase();
+  const cli = leerTabla('Clientes').filter(function (x) { return x.email === email; })[0];
+  if (!cli) throw new Error('No encontramos turnos con ese email. Reservá uno y quedás registrado.');
+  const cache = CacheService.getScriptCache();
+  const intentos = +(cache.get('cod_n_' + email) || 0);
+  if (intentos >= 5) throw new Error('Pediste muchos códigos. Probá en un rato.');
+  const cod = String(Math.floor(100000 + Math.random() * 900000));
+  cache.put('cod_' + email, cod, 600);
+  cache.put('cod_n_' + email, String(intentos + 1), 3600);
+  mail_('codigo', cli, null, null, config_(), { codigo: cod });
+  return { enviado: true };
+}
+
+function cuenta(d) {
+  const email = String(d.email || '').trim().toLowerCase();
+  const cache = CacheService.getScriptCache();
+  const sesionOk = d.sesion && cache.get('cli_' + d.sesion) === email;
+  if (!sesionOk) {
+    const cod = cache.get('cod_' + email);
+    if (!cod || cod !== String(d.codigo || '').trim()) throw new Error('El código no coincide o venció.');
+    cache.remove('cod_' + email);
+  }
+  const cli = leerTabla('Clientes').filter(function (x) { return x.email === email; })[0];
+  if (!cli) throw new Error('No encontramos tu cuenta.');
+  const sesion = sesionOk ? d.sesion : Utilities.getUuid();
+  cache.put('cli_' + sesion, email, 21600);
+  const hoy = hoy_(), servs = leerTabla('Servicios');
+  const turnos = leerTabla('Turnos').filter(function (t) { return t.cliente === cli.id; });
+  const proximos = turnos.filter(function (t) { return activo_(t) && t.estado !== 'vino' && t.dia >= hoy; })
+    .sort(function (a, b) { return (a.dia + a.hora) < (b.dia + b.hora) ? -1 : 1; })
+    .map(function (t) { return Object.assign(publicoTurno_(t, servs.filter(function (s) { return s.id === t.serv; })[0]), { token: t.token }); });
+  return { sesion: sesion, cliente: { nombre: cli.nombre, email: cli.email }, proximos: proximos, club: club_(cli.id, config_()), visitas: turnos.filter(function (t) { return t.estado === 'vino'; }).length };
+}
+
+/* ═════════ Panel (requiere sesión) ═════════ */
+function login(d) {
+  const clave = PropertiesService.getScriptProperties().getProperty('ADMIN_PASSWORD');
+  if (!clave) throw new Error('Falta configurar la clave del panel (ADMIN_PASSWORD).');
+  const cache = CacheService.getScriptCache(), n = +(cache.get('login_fallos') || 0);
+  if (n >= 8) throw new Error('Demasiados intentos. Esperá 15 minutos.');
+  if (String(d.clave || '') !== clave) { cache.put('login_fallos', String(n + 1), 900); throw new Error('Clave incorrecta.'); }
+  const token = Utilities.getUuid() + Utilities.getUuid();
+  const props = PropertiesService.getScriptProperties(), ahora = Date.now();
+  const vence = ahora + 30 * 864e5;
+  props.setProperty('tok_' + token, String(vence));
+  Object.keys(props.getProperties()).forEach(function (k) { if (k.indexOf('tok_') === 0 && +props.getProperty(k) < ahora) props.deleteProperty(k); });
+  return { token: token };
+}
+function tokenValido_(token) {
+  if (!token) return false;
+  const v = PropertiesService.getScriptProperties().getProperty('tok_' + token);
+  return !!v && +v > Date.now();
+}
+function salir(d, token) { PropertiesService.getScriptProperties().deleteProperty('tok_' + token); return {}; }
+function cambiarClave(d) {
+  const props = PropertiesService.getScriptProperties();
+  if (String(d.actual || '') !== props.getProperty('ADMIN_PASSWORD')) throw new Error('La clave actual no coincide.');
+  if (String(d.nueva || '').length < 8) throw new Error('La clave nueva tiene que tener al menos 8 caracteres.');
+  props.setProperty('ADMIN_PASSWORD', String(d.nueva));
+  return {};
+}
+
+function panel() {
+  const c = config_();
+  return {
+    config: c, hoy: hoy_(),
+    servicios: leerTabla('Servicios').sort(porOrden_),
+    clientes: leerTabla('Clientes'),
+    turnos: leerTabla('Turnos').map(function (t) { delete t.token; return t; }),
+    gastosFijos: leerTabla('GastosFijos').map(function (g) { g.ajustes = jsonSeguro_(g.ajustes, {}); return g; }),
+    gastosVar: leerTabla('GastosVar'),
+    bloqueos: leerTabla('Bloqueos'),
+    abonos: leerTabla('Abonos'),
+  };
+}
+
+function guardarTurno(d) {
+  const lock = LockService.getScriptLock();
+  lock.waitLock(20000);
+  try {
+    const c = config_();
+    let t = d.id ? leerTabla('Turnos').filter(function (x) { return x.id === d.id; })[0] : null;
+    const nuevo = !t;
+    if (nuevo) {
+      let cliId = d.cliente;
+      if (!cliId) {
+        const cli = { id: id_(), nombre: String(d.nombre || '').trim(), email: String(d.email || '').trim().toLowerCase(), tel: String(d.tel || '').trim(), club: !!c.club.on, alta: hoy_(), notas: '' };
+        if (cli.nombre.length < 2) throw new Error('Poné el nombre del cliente.');
+        agregar('Clientes', cli); cliId = cli.id;
+      }
+      t = { id: id_(), cliente: cliId, serv: d.serv, dia: d.dia, hora: d.hora, estado: 'confirmado', premio: !!d.premio, medio: '', monto: '', creado: ahora_(), token: Utilities.getUuid().replace(/-/g, ''), nota: d.nota || '' };
+    }
+    const antes = Object.assign({}, t);
+    ['serv', 'dia', 'hora', 'estado', 'medio', 'monto', 'nota', 'premio', 'abono'].forEach(function (k) { if (d[k] !== undefined) t[k] = d[k]; });
+    if (t.estado !== 'vino') { t.medio = ''; t.monto = ''; t.abono = ''; t.premio = false; }
+    if (t.medio !== 'abono') t.abono = '';
+    if (t.medio === 'abono') {
+      const ab = leerTabla('Abonos').filter(function (a) { return a.id === t.abono && a.cliente === t.cliente; })[0];
+      if (!ab) throw new Error('Ese cliente no tiene un plan activo.');
+      const usados = leerTabla('Turnos').filter(function (x) { return x.abono === ab.id && x.estado === 'vino' && x.id !== t.id; }).length;
+      if (usados >= ab.cortes) throw new Error('El plan ya no tiene cortes disponibles.');
+      t.monto = 0; t.premio = false;
+    }
+    const serv = servicioPorId_(t.serv);
+    if (!serv) throw new Error('Elegí un servicio.');
+    if (activo_(t) && (nuevo || t.dia !== antes.dia || t.hora !== antes.hora || t.serv !== antes.serv || !activo_(antes))) {
+      const libre = horarioLibre_(t.dia, t.hora, serv.minutos, t.id, false);
+      if (libre !== true) throw new Error(libre);
+    }
+    if (nuevo) agregar('Turnos', t); else actualizar('Turnos', t);
+    const cli = clientePorId_(t.cliente);
+    if (nuevo) mail_('confirmacion', cli, t, serv, c);
+    else if (t.estado === 'cancelado' && antes.estado !== 'cancelado') mail_('cancelacion', cli, t, serv, c);
+    else if (t.estado === 'vino' && antes.estado !== 'vino' && t.medio !== 'abono' && c.club.on && cli.club) {
+      const k = club_(cli.id, c);
+      mail_(k.premioProx ? 'premio' : 'sello', cli, t, serv, c, { club: k });
+    }
+    delete t.token;
+    return { turno: t, cliente: cli };
+  } finally { lock.releaseLock(); }
+}
+
+function guardarCliente(d) {
+  let cli = d.id ? clientePorId_(d.id) : null;
+  if (!cli) { cli = { id: id_(), nombre: '', email: '', tel: '', club: true, alta: hoy_(), notas: '' }; }
+  ['nombre', 'email', 'tel', 'club', 'notas'].forEach(function (k) { if (d[k] !== undefined) cli[k] = k === 'email' ? String(d[k]).trim().toLowerCase() : d[k]; });
+  if (d.id) actualizar('Clientes', cli); else agregar('Clientes', cli);
+  return { cliente: cli };
+}
+
+function guardarConfig(d) {
+  const c = config_();
+  ['negocio', 'horarios', 'paso', 'anticipacionMin', 'diasMax', 'club', 'plan'].forEach(function (k) {
+    if (d[k] === undefined) return;
+    c[k] = d[k];
+    const fila = leerTabla('Config').filter(function (x) { return x.clave === k; })[0];
+    if (fila) { fila.valor = JSON.stringify(d[k]); actualizar('Config', fila, 'clave'); }
+    else agregar('Config', { clave: k, valor: JSON.stringify(d[k]) });
+  });
+  return { config: c };
+}
+
+function guardarServicios(d) {
+  const lista = d.servicios || [];
+  const hoja = hoja_('Servicios');
+  if (hoja.getLastRow() > 1) hoja.getRange(2, 1, hoja.getLastRow() - 1, TABLAS.Servicios.length).clearContent();
+  lista.forEach(function (s, i) {
+    agregar('Servicios', { id: s.id || id_(), nombre: s.nombre, minutos: +s.minutos || 30, precio: +s.precio || 0, precioEfectivo: +s.precioEfectivo || 0, enPlan: !!s.enPlan, desc: s.desc || '', activo: s.activo !== false, orden: i });
+  });
+  return { servicios: leerTabla('Servicios').sort(porOrden_) };
+}
+
+function guardarFijo(d) {
+  const g = { id: d.id || id_(), nombre: d.nombre, monto: +d.monto || 0, frec: d.frec || 'mensual', ajustes: JSON.stringify(d.ajustes || {}) };
+  if (d.id) actualizar('GastosFijos', g); else agregar('GastosFijos', g);
+  g.ajustes = d.ajustes || {};
+  return { gasto: g };
+}
+function borrarFijo(d) { borrar('GastosFijos', d.id); return {}; }
+function guardarVariable(d) {
+  const v = { id: d.id || id_(), dia: d.dia, concepto: d.concepto, monto: +d.monto || 0 };
+  if (d.id) actualizar('GastosVar', v); else agregar('GastosVar', v);
+  return { gasto: v };
+}
+function borrarVariable(d) { borrar('GastosVar', d.id); return {}; }
+function guardarBloqueo(d) {
+  const b = { id: d.id || id_(), dia: d.dia, desde: d.desde || '', hasta: d.hasta || '', motivo: d.motivo || '' };
+  if (d.id) actualizar('Bloqueos', b); else agregar('Bloqueos', b);
+  return { bloqueo: b };
+}
+function borrarBloqueo(d) { borrar('Bloqueos', d.id); return {}; }
+function guardarAbono(d) {
+  const c = config_();
+  if (!clientePorId_(d.cliente)) throw new Error('Elegí el cliente.');
+  const dia = d.dia || hoy_();
+  const a = { id: d.id || id_(), cliente: d.cliente, dia: dia, vence: d.vence || sumar_(dia, (+c.plan.dias || 30) - 1), cortes: +d.cortes || +c.plan.cortes || 4, monto: d.monto !== undefined ? +d.monto : +c.plan.precio || 0, medio: d.medio || 'efectivo' };
+  if (d.id) actualizar('Abonos', a); else agregar('Abonos', a);
+  return { abono: a };
+}
+function borrarAbono(d) {
+  if (leerTabla('Turnos').some(function (t) { return t.abono === d.id && t.estado === 'vino'; })) throw new Error('Ese plan ya tiene cortes usados: no se puede borrar.');
+  borrar('Abonos', d.id); return {};
+}
+
+/* ═════════ Recordatorios (disparador diario, 18 h) ═════════ */
+function recordatorios() {
+  const c = config_(), manana = sumar_(hoy_(), 1), servs = leerTabla('Servicios'), clis = leerTabla('Clientes');
+  leerTabla('Turnos').filter(function (t) { return t.dia === manana && activo_(t) && t.estado !== 'vino'; }).forEach(function (t) {
+    const cli = clis.filter(function (x) { return x.id === t.cliente; })[0];
+    const serv = servs.filter(function (s) { return s.id === t.serv; })[0];
+    if (cli && cli.email) mail_('recordatorio', cli, t, serv, c);
+  });
+}
+
+/* ═════════ Reglas ═════════ */
+function horarioLibre_(dia, hora, minutos, ignorar, esCliente) {
+  const c = config_();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(dia || '') || !/^\d{2}:\d{2}$/.test(hora || '')) return 'Elegí día y horario.';
+  const ini = mins_(hora), fin = ini + (+minutos || 30);
+  if (esCliente) {
+    const hoy = hoy_();
+    if (dia < hoy || dia > sumar_(hoy, c.diasMax)) return 'Ese día no está disponible.';
+    if (dia === hoy && ini < mins_(ahoraHora_()) + (+c.anticipacionMin || 0)) return 'Ese horario ya no está disponible.';
+    const dow = new Date(dia + 'T12:00:00Z').getUTCDay();
+    const franjas = c.horarios[dow] || [];
+    if (!franjas.some(function (f) { return ini >= f[0] && fin <= f[1]; })) return 'Fuera del horario de atención.';
+  }
+  const bloqueado = leerTabla('Bloqueos').some(function (b) {
+    if (b.dia !== dia) return false;
+    if (!b.desde) return true;
+    return ini < mins_(b.hasta || '23:59') && fin > mins_(b.desde);
+  });
+  if (bloqueado && esCliente) return 'Ese horario no está disponible.';
+  const servs = leerTabla('Servicios');
+  const choca = leerTabla('Turnos').some(function (t) {
+    if (t.id === ignorar || t.dia !== dia || !activo_(t)) return false;
+    const s = servs.filter(function (x) { return x.id === t.serv; })[0];
+    const ti = mins_(t.hora), tf = ti + (s ? +s.minutos : 30);
+    return ini < tf && fin > ti;
+  });
+  if (choca) return 'Ese horario se acaba de ocupar. Elegí otro.';
+  return true;
+}
+function activo_(t) { return t.estado !== 'cancelado' && t.estado !== 'novino'; }
+function premios_(c) {
+  return (c.club.premios || []).filter(function (p) { return +p.visita > 0; }).sort(function (a, b) { return a.visita - b.visita; });
+}
+function descPremio_(p) { return p.tipo === 'gratis' ? 'gratis' : p.pct + '% off'; }
+function textoClub_(c) { return premios_(c).map(function (p) { return 'el ' + p.visita + '° corte ' + descPremio_(p); }).join(' y '); }
+function club_(clienteId, c) {
+  const cli = clientePorId_(clienteId), P = premios_(c);
+  const L = Math.max.apply(null, [1].concat(P.map(function (p) { return +p.visita; })));
+  const vinos = leerTabla('Turnos').filter(function (t) { return t.cliente === clienteId && t.estado === 'vino' && t.medio !== 'abono'; }).length;
+  const sellos = vinos % L, proxima = sellos + 1;
+  const premioProx = P.filter(function (p) { return +p.visita === proxima; })[0] || null;
+  const sig = P.filter(function (p) { return +p.visita >= proxima; })[0] || null;
+  return { socio: !!(cli && cli.club && c.club.on), L: L, vinos: vinos, sellos: sellos, proxima: proxima, premioProx: premioProx, sig: sig, premios: P };
+}
+
+/* ═════════ Emails ═════════ */
+function mail_(tipo, cli, t, serv, c, extra) {
+  if (!cli || !cli.email) return;
+  extra = extra || {};
+  const td = t || { dia: '0000-00-00', hora: '', premio: false };
+  const n = c.negocio, nom = String(cli.nombre || '').split(' ')[0];
+  const cuando = t ? diaLargo_(t.dia) + ' a las ' + t.hora : '';
+  const sitio = PropertiesService.getScriptProperties().getProperty('SITIO_URL') || '';
+  const linkCancelar = sitio && t && t.token ? sitio + '?cancelar=' + t.token : '';
+  const kk = extra.club, premioTxt = textoClub_(c);
+  const T = {
+    confirmacion: ['Tu turno está reservado · ' + td.dia.slice(8) + '/' + td.dia.slice(5, 7) + ' ' + td.hora, 'Tu turno está reservado.', 'Te espero el <b>' + cuando + '</b> para <b>' + (serv ? serv.nombre : '') + '</b>.' + (td.premio ? ' Este turno usa tu premio del club.' : '')],
+    cancelacion: ['Tu turno fue cancelado', 'Tu turno fue cancelado.', 'Se canceló tu turno del ' + cuando + '. Cuando quieras, reservá otro.'],
+    recordatorio: ['Te espero mañana a las ' + (t ? t.hora : ''), 'Te espero mañana.', 'Tu turno es el <b>' + cuando + '</b>. Si no podés venir, cancelalo así se lo doy a otro.'],
+    sello: ['Sumaste un sello', 'Sumaste un sello.', 'Gracias por venir. Llevás <b>' + (kk ? kk.sellos : '') + ' de ' + (kk ? kk.L : '') + '</b>. En el club, ' + premioTxt + '.'],
+    premio: ['Tu próximo corte tiene premio', 'Tu próximo corte tiene premio.', 'Tu ' + (kk ? kk.proxima : '') + '° corte es <b>' + (kk && kk.premioProx ? descPremio_(kk.premioProx) : '') + '</b>. Se aplica solo cuando venís.'],
+    codigo: ['Tu código para entrar: ' + extra.codigo, 'Tu código para entrar.', 'Usá <b style="font-size:22px;letter-spacing:4px">' + extra.codigo + '</b> para ver tus turnos. Vence en 10 minutos.'],
+  }[tipo];
+  if (!T) return;
+  const color = n.color || '#1A1A1A';
+  const boton = (tipo === 'confirmacion' || tipo === 'recordatorio') && linkCancelar
+    ? '<p style="margin:24px 0 0"><a href="' + linkCancelar + '" style="color:#888;font-size:13px">Cancelar este turno</a></p>' : '';
+  const reservar = (tipo === 'cancelacion' || tipo === 'premio' || tipo === 'sello') && sitio
+    ? '<p style="margin:24px 0 0"><a href="' + sitio + '" style="display:inline-block;background:' + color + ';color:#fff;padding:12px 22px;border-radius:999px;text-decoration:none;font-weight:bold">Reservar turno</a></p>' : '';
+  const html = '<div style="font-family:Arial,sans-serif;max-width:480px;margin:auto;padding:28px;border-radius:16px;background:#fff;border:1px solid #eee">'
+    + '<p style="margin:0 0 18px;font-weight:bold;color:' + color + ';font-size:18px">' + esc_(n.nombre) + '</p>'
+    + '<h2 style="margin:0 0 12px;font-size:22px">' + T[1] + '</h2><p>Hola ' + esc_(nom) + ',</p><p>' + T[2] + '</p>' + boton + reservar
+    + '<p style="color:#999;font-size:12px;margin-top:28px">' + esc_(n.nombre) + (n.direccion ? ' · ' + esc_(n.direccion) : '') + '</p></div>';
+  try { MailApp.sendEmail({ to: cli.email, subject: T[0], htmlBody: html, name: n.nombre }); } catch (err) { Logger.log('Mail no enviado: ' + err); }
+}
+
+/* ═════════ Planilla ═════════ */
+function hoja_(nombre) { return SpreadsheetApp.getActiveSpreadsheet().getSheetByName(nombre); }
+function leerTabla(nombre) {
+  const h = hoja_(nombre); if (!h || h.getLastRow() < 2) return [];
+  const cab = TABLAS[nombre];
+  return h.getRange(2, 1, h.getLastRow() - 1, cab.length).getDisplayValues()
+    .filter(function (f) { return f[0] !== ''; })
+    .map(function (f) {
+      const o = {};
+      cab.forEach(function (k, i) {
+        let v = f[i];
+        if (NUMEROS.indexOf(k) >= 0) v = v === '' ? '' : +v;
+        if (BOOLEANOS.indexOf(k) >= 0) v = v === 'true' || v === 'TRUE' || v === 'VERDADERO' || v === '1';
+        o[k] = v;
+      });
+      return o;
+    });
+}
+function fila_(nombre, o) { return TABLAS[nombre].map(function (k) { const v = o[k]; return v === undefined || v === null ? '' : typeof v === 'object' ? JSON.stringify(v) : String(v); }); }
+function agregar(nombre, o) {
+  const h = hoja_(nombre), r = h.getLastRow() + 1;
+  h.getRange(r, 1, 1, TABLAS[nombre].length).setNumberFormat('@').setValues([fila_(nombre, o)]);
+}
+function buscarFila_(nombre, valor, clave) {
+  const h = hoja_(nombre); if (h.getLastRow() < 2) return -1;
+  const col = TABLAS[nombre].indexOf(clave || 'id') + 1;
+  const vals = h.getRange(2, col, h.getLastRow() - 1, 1).getDisplayValues();
+  for (let i = 0; i < vals.length; i++) if (vals[i][0] === String(valor)) return i + 2;
+  return -1;
+}
+function actualizar(nombre, o, clave) {
+  const r = buscarFila_(nombre, o[clave || 'id'], clave);
+  if (r < 0) return agregar(nombre, o);
+  hoja_(nombre).getRange(r, 1, 1, TABLAS[nombre].length).setNumberFormat('@').setValues([fila_(nombre, o)]);
+}
+function borrar(nombre, idValor) { const r = buscarFila_(nombre, idValor); if (r > 0) hoja_(nombre).deleteRow(r); }
+
+/* ═════════ Utilidades ═════════ */
+function config_() {
+  const c = JSON.parse(JSON.stringify(CONFIG_INICIAL));
+  leerTabla('Config').forEach(function (f) { c[f.clave] = jsonSeguro_(f.valor, c[f.clave]); });
+  return c;
+}
+function jsonSeguro_(s, def) { try { return s === '' ? def : JSON.parse(s); } catch (e) { return def; } }
+function clientePorId_(id) { return leerTabla('Clientes').filter(function (x) { return x.id === id; })[0]; }
+function servicioPorId_(id) { return leerTabla('Servicios').filter(function (x) { return x.id === id; })[0]; }
+function minutosServ_(id) { const s = servicioPorId_(id); return s ? +s.minutos : 30; }
+function publicoTurno_(t, s) { return { dia: t.dia, hora: t.hora, estado: t.estado, premio: t.premio, servicio: s ? s.nombre : '', precio: s ? s.precio : 0 }; }
+function porOrden_(a, b) { return (+a.orden || 0) - (+b.orden || 0); }
+function id_() { return Utilities.getUuid().slice(0, 8); }
+function hoy_() { return Utilities.formatDate(new Date(), ZONA, 'yyyy-MM-dd'); }
+function ahoraHora_() { return Utilities.formatDate(new Date(), ZONA, 'HH:mm'); }
+function ahora_() { return Utilities.formatDate(new Date(), ZONA, "yyyy-MM-dd'T'HH:mm"); }
+function mins_(h) { return +h.slice(0, 2) * 60 + +h.slice(3, 5); }
+function sumar_(dia, n) { const d = new Date(dia + 'T12:00:00Z'); d.setUTCDate(d.getUTCDate() + n); return d.toISOString().slice(0, 10); }
+function diaLargo_(dia) {
+  const D = ['domingo', 'lunes', 'martes', 'miércoles', 'jueves', 'viernes', 'sábado'], M = ['enero', 'febrero', 'marzo', 'abril', 'mayo', 'junio', 'julio', 'agosto', 'septiembre', 'octubre', 'noviembre', 'diciembre'];
+  const d = new Date(dia + 'T12:00:00Z');
+  return D[d.getUTCDay()] + ' ' + d.getUTCDate() + ' de ' + M[d.getUTCMonth()];
+}
+function esc_(s) { return String(s || '').replace(/[&<>"']/g, function (ch) { return { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[ch]; }); }
